@@ -1,0 +1,745 @@
+# # app.py
+
+# from flask import Flask, request, jsonify
+# import uuid
+
+# from core.agent import planner_agent, researcher_agent, writer_agent
+# from core.tone_config import get_tone_config
+
+# from database.db import initialize_database
+
+
+# app = Flask(__name__)
+
+# @app.route("/test-rag/<run_id>")
+# def test_rag(run_id):
+#     from core.rag import search_and_store, retrieve_chunks
+
+#     # Store some chunks
+#     stored = search_and_store(
+#         run_id=run_id,
+#         chapter_number=1,
+#         queries=["historical returns of the S&P 500"]
+#     )
+
+#     # Retrieve them back
+#     chunks = retrieve_chunks(
+#         run_id=run_id,
+#         chapter_number=1,
+#         query="US savings statistics"
+#     )
+
+#     return jsonify({
+#         "chunks_stored": stored,
+#         "chunks_retrieved": len(chunks),
+#         "sample": chunks[0] if chunks else None
+#     })
+
+# # E:\aiuthor\runs\RUN-A85862CB
+
+# @app.route("/generate-book", methods=["POST"])
+# def generate_book():
+
+#     data = request.json
+
+#     # User brief
+#     brief = {
+#         "topic": data.get("topic"),
+#         "tone": data.get("tone"),
+#         "genre": data.get("genre"),
+#         "chapters": data.get("chapters"),
+#         "words_per_chapter": data.get("words_per_chapter"),
+#         "audience": data.get("audience")
+#     }
+
+#     # Unique Run ID
+#     run_id = f"RUN-{str(uuid.uuid4())[:8].upper()}"
+
+#     try:
+
+#         # STEP 1 → Planner
+#         initialize_database(run_id)
+
+#         plan = planner_agent(run_id, brief)
+
+#         # STEP 2 — Researcher
+#         # Fetches real web content for every chapter upfront.
+#         # Stores chunks in ChromaDB so Writer can query them later.
+#         # Does NOT call LLM — pure fetch, chunk, embed, store.
+#         researcher_agent(run_id, plan)
+
+#          # STEP 3 — Writer (one chapter at a time, sequential)
+#         # Sequential because each chapter reads memory from previous chapters.
+#         # Chapter 3 Writer needs to know what Chapter 1 and 2 established.
+#         chapters_output = []
+#         tone_rules = get_tone_config(brief["tone"])
+
+#         for chapter_info in plan["chapters"]:
+#             draft = writer_agent(
+#                 run_id=run_id,
+#                 chapter_info=chapter_info,
+#                 tone_rules=tone_rules,
+#                 word_count=brief["words_per_chapter"]
+#             )
+#             chapters_output.append({
+#                 "chapter_number": draft["chapter_number"],
+#                 "title":          draft["title"],
+#                 "word_count":     draft["word_count"]
+#             })
+
+#         return jsonify({
+#             "success": True,
+#             "run_id": run_id,
+#             "plan": plan
+#         })
+
+#     except Exception as e:
+
+#         return jsonify({
+#             "success": False,
+#             "error": str(e)
+#         }), 500
+
+
+# if __name__ == "__main__":
+#     app.run(debug=True)
+
+# app.py
+#
+# Flask entry point.
+# Does NOT call any agents directly.
+# Only calls run_pipeline() from core/pipeline.py.
+# Orchestration logic lives entirely in pipeline.py.
+
+from flask import Flask, request, jsonify
+import uuid
+import threading
+
+from database.db import initialize_database, execute_query
+from core.pipeline import run_pipeline
+from flask import Flask, request, jsonify, render_template, send_file
+
+app = Flask(__name__)
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+@app.route("/logs/<run_id>")
+def view_logs(run_id):
+    import os, json
+    from config import RUNS_DIR
+
+    log_dir = os.path.join(RUNS_DIR, run_id, "logs")
+
+    if not os.path.exists(log_dir):
+        return f"No logs found for run {run_id}", 404
+
+    def read_log(filename):
+        path = os.path.join(log_dir, filename)
+        if os.path.exists(path):
+            with open(path) as f:
+                return json.load(f)
+        return []
+
+    logs = {
+        "agent_trace": read_log("agent_trace.json"),
+        "prompt_log":  read_log("prompt_log.json"),
+        "memory_io":   read_log("memory_io_log.json"),
+        "cost_ledger": read_log("cost_ledger.json")
+    }
+
+    total_cost = sum(
+        e.get("cost_usd", 0)
+        for e in logs["cost_ledger"]
+        if isinstance(e, dict)
+    )
+
+    # ---------------- TRACE HTML ----------------
+
+    trace_html = "".join([
+        f"""
+        <div class="entry">
+            <span class="agent">{e.get('agent','?')}</span>
+            {('— Ch.' + str(e['chapter'])) if e.get('chapter') else ''}
+            &nbsp;|&nbsp;
+
+            <span class="{'success' if e.get('status') == 'success' else 'failed'}">
+                {e.get('status','?')}
+            </span>
+
+            &nbsp;|&nbsp;
+            {e.get('duration_ms','?')}ms
+
+            <br>
+
+            <small style="color:#8b949e">
+                {e.get('summary','')}
+            </small>
+        </div>
+        """
+        for e in logs["agent_trace"]
+    ])
+
+    # ---------------- PROMPT HTML ----------------
+
+    prompt_html = "".join([
+        f"""
+        <div class="entry">
+
+            <span class="agent">{e.get('agent','?')}</span>
+
+            {('— Ch.' + str(e['chapter'])) if e.get('chapter') else ''}
+
+            &nbsp;|&nbsp;
+
+            {e.get('model','?')}
+
+            &nbsp;|&nbsp;
+
+            in:{e.get('input_tokens','?')}
+            out:{e.get('output_tokens','?')}
+
+            &nbsp;|&nbsp;
+
+            <span class="cost">
+                $ {format(e.get('cost_usd',0), '.4f')}
+            </span>
+
+            <br><br>
+
+            <strong>System:</strong>
+
+            <div class="prompt-text">
+                {e.get('system_prompt','')}
+            </div>
+
+            <br>
+
+            <strong>User:</strong>
+
+            <div class="prompt-text">
+                {e.get('user_prompt','')}
+            </div>
+
+            <br>
+
+            <strong>Response:</strong>
+
+            <div class="prompt-text">
+                {e.get('response','')}
+            </div>
+
+        </div>
+        """
+        for e in logs["prompt_log"]
+    ])
+
+    # ---------------- MEMORY HTML ----------------
+
+    memory_html = "".join([
+        f"""
+        <div class="entry">
+
+            <span class="{'success' if e.get('operation') == 'write' else 'agent'}">
+                {e.get('operation','?').upper()}
+            </span>
+
+            &nbsp;|&nbsp;
+
+            <strong>{e.get('store','?')}</strong>
+
+            &nbsp;|&nbsp;
+
+            {e.get('agent','?')}
+
+            {('— Ch.' + str(e['chapter'])) if e.get('chapter') else ''}
+
+            <br>
+
+            <small style="color:#8b949e">
+                {e.get('summary','')}
+            </small>
+
+        </div>
+        """
+        for e in logs["memory_io"]
+    ])
+
+    # ---------------- COST HTML ----------------
+
+    cost_html = "".join([
+        f"""
+        <div class="entry">
+
+            <span class="agent">
+                {e.get('agent','?')}
+            </span>
+
+            {('— Ch.' + str(e['chapter'])) if e.get('chapter') else ''}
+
+            &nbsp;|&nbsp;
+
+            {e.get('model','?')}
+
+            &nbsp;|&nbsp;
+
+            in:{e.get('input_tokens','?')}
+            out:{e.get('output_tokens','?')}
+
+            &nbsp;|&nbsp;
+
+            <span class="cost">
+                $ {format(e.get('cost_usd',0), '.4f')}
+            </span>
+
+            &nbsp;|&nbsp;
+
+            cumulative:
+
+            <span class="cost">
+                $ {format(e.get('cumulative_usd',0), '.4f')}
+            </span>
+
+        </div>
+        """
+        for e in logs["cost_ledger"]
+    ])
+
+    # ---------------- MAIN HTML ----------------
+
+    html = f"""
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>Logs — {run_id}</title>
+
+    <style>
+
+        body {{
+            font-family: monospace;
+            padding: 20px;
+            background: #0f0f0f;
+            color: #e0e0e0;
+        }}
+
+        h1 {{
+            color: #7ee787;
+        }}
+
+        h2 {{
+            color: #79c0ff;
+            border-bottom: 1px solid #333;
+            padding-bottom: 8px;
+            margin-top: 30px;
+        }}
+
+        .entry {{
+            background: #1a1a1a;
+            border: 1px solid #333;
+            border-radius: 6px;
+            padding: 12px;
+            margin-bottom: 10px;
+        }}
+
+        .agent {{
+            color: #ffa657;
+            font-weight: bold;
+        }}
+
+        .success {{
+            color: #7ee787;
+        }}
+
+        .failed {{
+            color: #f85149;
+        }}
+
+        .cost {{
+            color: #d2a8ff;
+        }}
+
+        .prompt-text {{
+            background: #111;
+            padding: 10px;
+            border-radius: 4px;
+            white-space: pre-wrap;
+            font-size: 12px;
+            max-height: 200px;
+            overflow-y: auto;
+        }}
+
+        .summary {{
+            background: #1a2a1a;
+            border: 1px solid #7ee787;
+            padding: 15px;
+            border-radius: 6px;
+            margin-bottom: 20px;
+        }}
+
+        .tabs {{
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }}
+
+        .tab {{
+            padding: 8px 16px;
+            background: #1a1a1a;
+            border: 1px solid #333;
+            border-radius: 4px;
+            cursor: pointer;
+            color: #79c0ff;
+        }}
+
+        .tab.active {{
+            border-color: #79c0ff;
+        }}
+
+        .tab-content {{
+            display: none;
+        }}
+
+        .tab-content.active {{
+            display: block;
+        }}
+
+    </style>
+
+</head>
+
+<body>
+
+    <h1>Logs — {run_id}</h1>
+
+    <div class="summary">
+
+        <strong>Summary</strong>
+
+        <br>
+
+        Agent steps: {len(logs['agent_trace'])}
+
+        &nbsp;|&nbsp;
+
+        LLM calls: {len(logs['prompt_log'])}
+
+        &nbsp;|&nbsp;
+
+        Memory ops: {len(logs['memory_io'])}
+
+        &nbsp;|&nbsp;
+
+        Total cost:
+
+        <span class="cost">
+            $ {format(total_cost, '.4f')}
+        </span>
+
+    </div>
+
+    <div class="tabs">
+
+        <div class="tab active" onclick="showTab('trace')">
+            Agent Trace ({len(logs['agent_trace'])})
+        </div>
+
+        <div class="tab" onclick="showTab('prompts')">
+            Prompt Log ({len(logs['prompt_log'])})
+        </div>
+
+        <div class="tab" onclick="showTab('memory')">
+            Memory I/O ({len(logs['memory_io'])})
+        </div>
+
+        <div class="tab" onclick="showTab('cost')">
+            Cost Ledger ({len(logs['cost_ledger'])})
+        </div>
+
+    </div>
+
+    <div id="tab-trace" class="tab-content active">
+        <h2>Agent Trace</h2>
+        {trace_html}
+    </div>
+
+    <div id="tab-prompts" class="tab-content">
+        <h2>Prompt Log</h2>
+        {prompt_html}
+    </div>
+
+    <div id="tab-memory" class="tab-content">
+        <h2>Memory I/O</h2>
+        {memory_html}
+    </div>
+
+    <div id="tab-cost" class="tab-content">
+        <h2>Cost Ledger</h2>
+
+        {cost_html}
+
+        <div class="summary">
+            <strong>
+                Total:
+                <span class="cost">
+                    $ {format(total_cost, '.4f')}
+                </span>
+            </strong>
+        </div>
+    </div>
+
+    <script>
+
+        function showTab(name) {{
+
+            document.querySelectorAll('.tab-content')
+                .forEach(t => t.classList.remove('active'));
+
+            document.querySelectorAll('.tab')
+                .forEach(t => t.classList.remove('active'));
+
+            document.getElementById('tab-' + name)
+                .classList.add('active');
+
+            event.target.classList.add('active');
+        }}
+
+    </script>
+
+</body>
+</html>
+"""
+
+    return html
+
+
+@app.route("/generate-book", methods=["POST"])
+def generate_book():
+
+    data   = request.json
+    run_id = f"RUN-{str(uuid.uuid4())[:8].upper()}"
+
+    brief = {
+        "topic":             data.get("topic"),
+        "tone":              data.get("tone"),
+        "genre":             data.get("genre"),
+        "chapters":          data.get("chapters"),
+        "words_per_chapter": data.get("words_per_chapter"),
+        "audience":          data.get("audience")
+    }
+
+    # Initialize DB and folder structure for this run
+    initialize_database(run_id)
+
+    # Insert run record into database immediately
+    execute_query(run_id, """
+        INSERT INTO runs (run_id, topic, tone, genre, chapters, words_per_chapter, audience, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'created')
+    """, (
+        run_id,
+        brief["topic"], brief["tone"], brief["genre"],
+        brief["chapters"], brief["words_per_chapter"],
+        brief["audience"]
+    ))
+
+    # Run pipeline in background thread.
+    # This lets Flask return run_id immediately
+    # so the UI can start polling /status/{run_id}.
+    # Without this, the request would time out on long books.
+    def run_in_background():
+        try:
+            run_pipeline(run_id, brief)
+        except Exception as e:
+            print(f"Pipeline failed for {run_id}: {e}")
+
+    thread = threading.Thread(target=run_in_background)
+    thread.daemon = True
+    thread.start()
+
+    # Return immediately with run_id
+    # UI polls /status/{run_id} to track progress
+    return jsonify({
+        "success": True,
+        "run_id":  run_id,
+        "message": "Pipeline started. Poll /status/{run_id} for progress."
+    })
+
+
+@app.route("/status/<run_id>")
+def get_status(run_id):
+    """
+    Returns current pipeline status.
+    UI polls this every 3 seconds to show live progress.
+    """
+    import os, json
+    from config import RUNS_DIR
+
+    path = os.path.join(RUNS_DIR, run_id, "status.json")
+
+    if not os.path.exists(path):
+        return jsonify({"status": "not_found"}), 404
+
+    with open(path) as f:
+        return jsonify(json.load(f))
+    
+
+# Add these routes to app.py
+
+@app.route("/download/<run_id>/<file_type>")
+def download(run_id, file_type):
+    """Serves PDF or DOCX for download."""
+    import os
+    from flask import send_file
+    from config import RUNS_DIR
+
+    paths = {
+        "pdf":  os.path.join(RUNS_DIR, run_id, "output", "book.pdf"),
+        "docx": os.path.join(RUNS_DIR, run_id, "output", "book.docx")
+    }
+
+    if file_type not in paths:
+        return jsonify({"error": "invalid file type"}), 400
+
+    path = paths[file_type]
+
+    if not os.path.exists(path):
+        return jsonify({"error": "file not found"}), 404
+
+    return send_file(path, as_attachment=True)
+
+@app.route("/eval/<run_id>")
+def get_eval(run_id):
+    """
+    Returns evaluation report for a completed run.
+    Shows scores for all 5 checks.
+    """
+    import os, json
+    from config import RUNS_DIR
+
+    path = os.path.join(RUNS_DIR, run_id, "output", "eval_report.json")
+
+    if not os.path.exists(path):
+        return jsonify({"error": "Eval report not found"}), 404
+
+    with open(path) as f:
+        return jsonify(json.load(f))
+
+@app.route("/result/<run_id>")
+def get_result(run_id):
+    """
+    Returns final result for a completed run.
+    """
+    import os, json
+    from config import RUNS_DIR
+
+    plan_path = os.path.join(RUNS_DIR, run_id, "plan.json")
+
+    if not os.path.exists(plan_path):
+        return jsonify({"error": "Run not found or not complete"}), 404
+
+    with open(plan_path) as f:
+        plan = json.load(f)
+
+    return jsonify({
+        "success": True,
+        "run_id":  run_id,
+        "plan":    plan
+    })
+
+@app.route("/test-c/<run_id>", methods=["POST"])
+def test_c(run_id):
+    """
+    Test C: Regenerate a chapter in different tones.
+
+    Body:
+        chapter_number: which chapter (default 3)
+        tones: list of tones to generate
+
+    Uses existing run's research and outline.
+    Does not rerun Planner or Researcher.
+    """
+    import threading
+    from core.pipeline import run_test_c
+
+    data           = request.json or {}
+    chapter_number = data.get("chapter_number", 3)
+    tones          = data.get("tones", ["academic", "motivational", "witty"])
+
+    def run_in_background():
+        try:
+            run_test_c(run_id, chapter_number, tones)
+        except Exception as e:
+            print(f"Test C failed: {e}")
+
+    thread = threading.Thread(target=run_in_background)
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({
+        "success":        True,
+        "run_id":         run_id,
+        "chapter_number": chapter_number,
+        "tones":          tones,
+        "message":        f"Regenerating chapter {chapter_number} in {tones}. Poll /status/{run_id}"
+    })
+
+
+@app.route("/test-c/<run_id>/download/<tone>")
+def download_test_c(run_id, tone):
+    """Download a Test C regenerated chapter."""
+    import os
+    from flask import send_file
+    from config import RUNS_DIR
+
+    path = os.path.join(
+        RUNS_DIR, run_id, "output", "test_c",
+        f"chapter_3_{tone}.txt"
+    )
+
+    if not os.path.exists(path):
+        return jsonify({"error": "File not found"}), 404
+
+    return send_file(path, as_attachment=True)
+
+@app.route("/test-d/<run_id>", methods=["POST"])
+def test_d(run_id):
+    """
+    Test D: Insert a chapter and self-heal TOC, callbacks, glossary.
+
+    Body:
+        after_chapter:     insert after this chapter (default 4)
+        new_chapter_topic: topic for the new chapter
+    """
+    import threading
+    from core.pipeline import run_test_d
+
+    data              = request.json or {}
+    after_chapter     = data.get("after_chapter", 4)
+    new_chapter_topic = data.get(
+        "new_chapter_topic",
+        "The Emergency Fund: Your Financial Safety Net"
+    )
+
+    def run_in_background():
+        try:
+            run_test_d(run_id, after_chapter, new_chapter_topic)
+        except Exception as e:
+            print(f"Test D failed: {e}")
+
+    thread = threading.Thread(target=run_in_background)
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({
+        "success":            True,
+        "run_id":             run_id,
+        "after_chapter":      after_chapter,
+        "new_chapter_topic":  new_chapter_topic,
+        "message":            f"Inserting chapter after {after_chapter}. Poll /status/{run_id}"
+    })
+
+
+if __name__ == "__main__":
+    app.run(debug=True)

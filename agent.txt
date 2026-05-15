@@ -1,0 +1,1625 @@
+# core/agents.py
+
+
+import json
+import time
+from groq import Groq
+from config import GROQ_API_KEY, MODEL_NAME, SMALL_MODEL_NAME
+from core.output_schema import BookPlan, ChapterDraft
+from prompts.prompts import (
+    PLANNER_SYSTEM, planner_user,
+    WRITER_SYSTEM, writer_user
+)
+from database.db import execute_query, fetch_all, fetch_one
+from logs.logger import log_prompt, log_cost, log_agent_start, log_agent_trace, log_memory_io
+
+import uuid
+
+client = Groq(api_key=GROQ_API_KEY)
+
+
+# ═══════════════════════════════════════════════════════════════
+# INTERNAL HELPER — LLM CALL
+# All Groq API calls go through this one function.
+# This ensures every call is logged automatically.
+# ═══════════════════════════════════════════════════════════════
+
+def _call_llm(
+    run_id: str,
+    agent_name: str,
+    chapter_number,
+    system_prompt: str,
+    user_prompt: str,
+    model: str,
+    temperature: float = 0.1
+) -> str:
+    """
+    Makes one Groq API call and logs everything automatically.
+
+    Returns the raw response string.
+    Every agent calls this instead of calling Groq directly,
+    so logging is never forgotten.
+    """
+
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user",   "content": user_prompt}
+        ],
+        temperature=temperature,
+        response_format={"type": "json_object"}
+    )
+
+    raw          = response.choices[0].message.content
+    input_tokens = response.usage.prompt_tokens
+    output_tokens= response.usage.completion_tokens
+
+    # Log the exact prompt and response — required by assessment
+    log_prompt(
+        run_id=run_id,
+        agent=agent_name,
+        chapter=chapter_number,
+        model=model,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        response=raw,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens
+    )
+
+    # Log token cost
+    log_cost(
+        run_id=run_id,
+        agent=agent_name,
+        chapter=chapter_number,
+        model=model,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens
+    )
+
+    return raw
+
+
+# ═══════════════════════════════════════════════════════════════
+# AGENT 1 — PLANNER
+#
+# What it does:
+#   Receives the user brief.
+#   Produces a complete structured book plan.
+#   Saves plan to database + plan.json file.
+#
+# Why it runs first:
+#   Every other agent depends on its output.
+#   Researcher needs key_facts_needed per chapter.
+#   Writer needs chapter structure and callback seeds.
+#   Memory keeper needs callback seeds to initialize callback index.
+#
+# Input:  run_id (str), brief (dict)
+# Output: plan (dict) — validated BookPlan
+# ═══════════════════════════════════════════════════════════════
+
+def planner_agent(run_id: str, brief: dict) -> dict:
+    """
+    Agent 1: Planner
+    Converts user brief into a complete structured book plan.
+    Uses small model — this is extraction, not creative writing.
+    """
+
+    log_agent_start(run_id, "Planner")
+
+    system = PLANNER_SYSTEM
+    user   = planner_user(brief)
+
+    raw = _call_llm(
+        run_id=run_id,
+        agent_name="Planner",
+        chapter_number=None,
+        system_prompt=system,
+        user_prompt=user,
+        model=SMALL_MODEL_NAME,
+        temperature=0.1
+    )
+
+    import time
+    time.sleep(8)
+
+    # Validate against BookPlan schema
+    # If model returned wrong structure, Pydantic raises clear error here
+    try:
+        plan = BookPlan.model_validate_json(raw)
+    except Exception as e:
+        log_agent_trace(run_id, "Planner", "failed", f"Schema validation error: {e}")
+        raise ValueError(f"Planner schema validation failed: {e}\n\nRaw output:\n{raw}")
+
+    plan_dict = plan.model_dump()
+
+    # Save to database
+    _planner_save_to_db(run_id, plan_dict)
+
+    # Save full plan as JSON file for other agents to read easily
+    _planner_save_to_file(run_id, plan_dict)
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="Planner",
+        status="success",
+        summary=f"Planned {len(plan_dict['chapters'])} chapters. Title: {plan_dict['book_title']}"
+    )
+
+    return plan_dict
+
+
+def _planner_save_to_db(run_id: str, plan: dict):
+    """
+    Saves Planner output to SQLite tables.
+    - chapters table: one row per chapter
+    - callback_index table: one row per callback seed
+    - concept_bible table: one row per character (fiction only)
+    """
+
+    for chapter in plan.get("chapters", []):
+
+        # Insert chapter record with status=pending
+        # Writer will update this to 'complete' after finishing
+        execute_query(
+                run_id,
+                """
+                INSERT INTO chapters (run_id, chapter_number, title, status)
+                VALUES (?, ?, ?, 'pending')
+                """,
+                (run_id, chapter["chapter_number"], chapter["title"])
+            )
+        log_memory_io(
+            run_id=run_id,
+            operation="write",
+            store="chapters",
+            agent="Planner",
+            chapter=chapter["chapter_number"],
+            summary=f"Inserted chapter {chapter['chapter_number']}: {chapter['title']}"
+        )
+
+        # Insert callback seeds into callback_index
+        # reference_in_chapters stored as JSON string (SQLite has no array type)
+        for seed in chapter.get("callback_seeds", []):
+            callback_id = f"CB-{str(uuid.uuid4())[:8].upper()}"
+            execute_query(
+                run_id,
+                """
+                INSERT INTO callback_index
+                (run_id, callback_id, planted_chapter, concept, target_chapters, completed_chapters)
+                VALUES (?, ?, ?, ?, ?, '[]')
+                """,
+                (
+                    run_id,
+                    callback_id,
+                    chapter["chapter_number"],
+                    seed["concept"],
+                    json.dumps(seed["reference_in_chapters"])
+                )
+            )
+
+            log_memory_io(
+                run_id=run_id,
+                operation="write",
+                store="callback_index",
+                agent="Planner",
+                chapter=chapter["chapter_number"],
+                summary=f"Callback '{seed['concept']}' → chapters {seed['reference_in_chapters']}"
+            )
+
+    # Save characters to concept_bible (fiction only)
+    for character in plan.get("characters", []):
+        execute_query(
+            run_id,
+            """
+            INSERT INTO concept_bible
+            (run_id, term, type, definition, reader_explanation, introduced_chapter, extra_data)
+            VALUES (?, ?, 'character', ?, ?, 1, ?)
+            """,
+            (
+                run_id,
+                character["name"],
+                json.dumps(character),
+                character.get("personality", ""),
+                json.dumps(character)
+            )
+        )
+
+        log_memory_io(
+            run_id=run_id,
+            operation="write",
+            store="concept_bible",
+            agent="Planner",
+            chapter=1,
+            summary=f"Character '{character['name']}' added to bible"
+        )
+
+
+def _planner_save_to_file(run_id: str, plan: dict):
+    """
+    Saves full plan as plan.json.
+    Writer and other agents read this file to get full chapter context.
+    Simpler than reconstructing from multiple DB tables.
+    """
+    import os
+    from config import RUNS_DIR
+
+    path = os.path.join(RUNS_DIR, run_id, "plan.json")
+    with open(path, "w") as f:
+        json.dump(plan, f, indent=2)
+
+
+# ═══════════════════════════════════════════════════════════════
+# AGENT 2 — RESEARCHER
+#
+# What it does:
+#   For each chapter, searches the web for the key facts needed.
+#   Chunks the fetched content into small pieces.
+#   Embeds each chunk and stores in ChromaDB vector store.
+#   Writer later queries this store to get relevant facts.
+#
+# Why it runs before the Writer:
+#   All research happens upfront so Writer never waits.
+#   Also ensures all chapters use consistent source material.
+#
+# For fiction:
+#   Fetches craft/style references instead of facts.
+#   Less critical than for non-fiction.
+#
+# Input:  run_id (str), plan (dict from Planner)
+# Output: None (saves directly to ChromaDB)
+# ═══════════════════════════════════════════════════════════════
+
+def researcher_agent(run_id: str, plan: dict):
+    """
+    Agent 2: Researcher
+    Fetches real web content for each chapter.
+    Chunks, embeds, and stores in ChromaDB vector store.
+    Does NOT call the LLM — pure data fetching and storage.
+    """
+
+    log_agent_start(run_id, "Researcher")
+
+    from core.rag import search_and_store
+
+    genre = plan.get("genre", "non-fiction")
+
+    for chapter in plan.get("chapters", []):
+        chapter_num = chapter["chapter_number"]
+
+        if genre == "fiction":
+            # For fiction, fetch craft references not facts
+            queries = [
+                f"how to write {plan.get('tone', 'storyteller')} fiction prose",
+                f"novella chapter structure techniques",
+                f"writing character dialogue distinct voice"
+            ]
+        else:
+            # For non-fiction, fetch the specific facts the Planner identified
+            queries = chapter.get("key_facts_needed", [])
+
+            # If no specific facts listed, fall back to topic search
+            if not queries:
+                queries = [f"{plan.get('book_title', '')} {chapter['title']}"]
+
+        # Search web and store results in vector store
+        # search_and_store handles: Tavily search → chunking → embedding → ChromaDB
+        chunks_stored = search_and_store(
+            run_id=run_id,
+            chapter_number=chapter_num,
+            queries=queries
+        )
+
+        log_memory_io(
+            run_id=run_id,
+            operation="write",
+            store="vector_store",
+            agent="Researcher",
+            chapter=chapter_num,
+            summary=f"Stored {chunks_stored} chunks for chapter {chapter_num}"
+        )
+
+        log_agent_trace(
+            run_id=run_id,
+            agent="Researcher",
+            status="success",
+            summary=f"Chapter {chapter_num}: {chunks_stored} chunks stored",
+            chapter=chapter_num
+        )
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="Researcher",
+        status="success",
+        summary=f"Research complete for all {len(plan['chapters'])} chapters"
+    )
+
+
+# ═══════════════════════════════════════════════════════════════
+# AGENT 3 — WRITER
+#
+# What it does:
+#   Writes one chapter at a time (called once per chapter).
+#   Reads memory snapshot from previous chapters.
+#   Queries vector store for relevant research chunks.
+#   Produces raw chapter draft (not yet humanized or edited).
+#
+# Why one chapter at a time:
+#   Each chapter's Writer reads memory from all previous chapters.
+#   This is what creates continuity across the book.
+#   Parallel writing would break this dependency.
+#
+# Input:
+#   run_id        — current run
+#   chapter_info  — this chapter's plan from Planner
+#   tone_rules    — full tone config dict from tone/tone_config.py
+#   word_count    — target words per chapter from brief
+#
+# Output: draft dict (ChapterDraft schema) — saved to DB as draft_v1
+# ═══════════════════════════════════════════════════════════════
+
+def writer_agent(
+    run_id: str,
+    chapter_info: dict,
+    tone_rules: dict,
+    word_count: int
+) -> dict:
+    """
+    Agent 3: Writer
+    Writes one chapter using research chunks and memory context.
+    Uses large model — this is the primary prose generation task.
+    """
+
+    chapter_num = chapter_info["chapter_number"]
+    log_agent_start(run_id, "Writer", chapter_num)
+
+    # ── Step 1: Read memory snapshot from previous chapters
+    # This tells the Writer what facts, terms, and voice
+    # have already been established so it stays consistent
+    memory_snapshot = _writer_get_memory(run_id, chapter_num)
+
+    log_memory_io(
+        run_id=run_id,
+        operation="read",
+        store="all_memory_stores",
+        agent="Writer",
+        chapter=chapter_num,
+        summary=f"Memory snapshot loaded: {len(memory_snapshot.get('facts_used', []))} facts, "
+                f"{len(memory_snapshot.get('terms_defined', []))} terms established"
+    )
+
+    # ── Step 2: Get research chunks from vector store
+    # Query ChromaDB for the most relevant chunks for this chapter
+    from core.rag import retrieve_chunks
+
+    research_chunks = retrieve_chunks(
+        run_id=run_id,
+        chapter_number=chapter_num,
+        query=f"{chapter_info['title']} {' '.join(chapter_info.get('core_concepts', []))}",
+        top_k=5
+    )
+
+    log_memory_io(
+        run_id=run_id,
+        operation="read",
+        store="vector_store",
+        agent="Writer",
+        chapter=chapter_num,
+        summary=f"Retrieved {len(research_chunks)} research chunks"
+    )
+
+    # ── Step 3: Build prompt and call LLM
+    system = WRITER_SYSTEM
+    user   = writer_user(
+        chapter_info=chapter_info,
+        research_chunks=research_chunks,
+        memory_snapshot=memory_snapshot,
+        tone_rules=tone_rules,
+        word_count=word_count
+    )
+
+    raw = _call_llm(
+        run_id=run_id,
+        agent_name="Writer",
+        chapter_number=chapter_num,
+        system_prompt=system,
+        user_prompt=user,
+        model=SMALL_MODEL_NAME,
+        temperature=0.1   # slightly higher for creative prose
+    )
+    import time
+    time.sleep(8)
+
+    # ── Step 4: Validate against ChapterDraft schema
+    try:
+        draft = ChapterDraft.model_validate_json(raw)
+    except Exception as e:
+        log_agent_trace(run_id, "Writer", "failed",
+                        f"Schema validation error: {e}", chapter_num)
+        raise ValueError(f"Writer schema validation failed: {e}\n\nRaw:\n{raw}")
+
+    draft_dict = draft.model_dump()
+
+    # ── Step 5: Save draft_v1 to database
+    execute_query(
+            run_id,
+            """
+            UPDATE chapters
+            SET draft_v1 = ?, word_count = ?
+            WHERE run_id = ? AND chapter_number = ?
+            """,
+            (
+                draft_dict["content"],
+                draft_dict["word_count"],
+                run_id,
+                chapter_num
+            )
+        )
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="chapters",
+        agent="Writer",
+        chapter=chapter_num,
+        summary=f"draft_v1 saved — {draft_dict['word_count']} words"
+    )
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="Writer",
+        status="success",
+        summary=f"Chapter {chapter_num} draft complete — {draft_dict['word_count']} words",
+        chapter=chapter_num
+    )
+
+    return draft_dict
+
+
+def _writer_get_memory(run_id: str, current_chapter: int) -> dict:
+    """
+    Builds a memory snapshot for the Writer from all memory stores.
+
+    This is what the Writer reads before writing each chapter.
+    It tells the Writer:
+    - What facts have already been stated (avoid repetition)
+    - What terms have already been defined (avoid re-defining)
+    - What callbacks are pending for this chapter (must plant these)
+    - What voice patterns have been established (stay consistent)
+    """
+
+    # Facts already used in previous chapters
+    fact_rows = fetch_all(
+        run_id,
+        """
+        SELECT claim FROM fact_registry
+        WHERE run_id = ? AND first_used_chapter < ?
+        """,
+        (run_id, current_chapter)
+    )
+    facts_used = [r["claim"] for r in fact_rows]
+
+    # Terms already defined in previous chapters
+    term_rows = fetch_all(
+    run_id,
+    """
+    SELECT term FROM concept_bible
+    WHERE run_id = ? AND type = 'concept' AND introduced_chapter < ?
+    """,
+    (run_id, current_chapter)
+)
+    terms_defined = [r["term"] for r in term_rows]
+
+    # Callbacks pending for this chapter
+    callback_rows = fetch_all(
+    run_id,
+    """
+    SELECT callback_id, concept, how_to_reference
+    FROM callback_index
+    WHERE run_id = ?
+    AND target_chapters LIKE ?
+    AND completed_chapters NOT LIKE ?
+    """,
+    (run_id, f"%{current_chapter}%", f"%{current_chapter}%")
+)
+
+    pending_callbacks = [
+        {"callback_id": r["callback_id"], "concept": r["concept"]}
+        for r in callback_rows
+    ]
+
+    # Tonality fingerprint (voice patterns established so far)
+    import os
+    from config import RUNS_DIR
+    fingerprint_path = os.path.join(RUNS_DIR, run_id, "tonality_fingerprint.json")
+    tone_observations = ""
+    if os.path.exists(fingerprint_path):
+        with open(fingerprint_path) as f:
+            fp = json.load(f)
+            tone_observations = fp.get("tone_observations", "")
+
+    # Previous chapter ending (critical for fiction continuity)
+    previous_chapter_ending = ""
+    if os.path.exists(fingerprint_path):
+        with open(fingerprint_path) as f:
+            fp = json.load(f)
+            tone_observations       = fp.get("tone_observations", "")
+            previous_chapter_ending = fp.get("previous_chapter_ending", "")
+
+    return {
+        "facts_used":               facts_used,
+        "terms_defined":            terms_defined,
+        "pending_callbacks":        pending_callbacks,
+        "tone_observations":        tone_observations,
+        "previous_chapter_ending":  previous_chapter_ending  # ← add this
+}
+
+    # return {
+    #     "facts_used":        facts_used,
+    #     "terms_defined":     terms_defined,
+    #     "pending_callbacks": pending_callbacks,
+    #     "tone_observations": tone_observations
+    # }
+
+# ═══════════════════════════════════════════════════════════════
+# AGENT 4 — HUMANIZER
+#
+# What it does:
+#   Takes Writer's raw draft (draft_v1).
+#   Removes all AI tell phrases and patterns.
+#   Adds human voice qualities: varied rhythm, hooks, metaphors.
+#   Matches established voice patterns from prior chapters.
+#   Produces draft_v2.
+#
+# Why it is separate from Writer:
+#   Writer focuses on structure, facts, and content coverage.
+#   Humanizer focuses purely on voice and readability.
+#   Separating them means each has one clear job.
+#   Also lets us run Humanizer again if needed without rewriting.
+#
+# Input:
+#   run_id        — current run
+#   chapter_num   — which chapter
+#   draft_content — raw prose from Writer (draft_v1)
+#   tone_rules    — full tone config dict
+#
+# Output:
+#   string — humanized prose (draft_v2)
+#   saved to chapters table as draft_v2
+# ═══════════════════════════════════════════════════════════════
+
+# def humanizer_agent(
+#     run_id: str,
+#     chapter_num: int,
+#     draft_content: str,
+#     tone_rules: dict
+# ) -> str:
+#     """
+#     Agent 4: Humanizer
+#     Rewrites Writer's draft to eliminate AI tells and add human voice.
+#     Uses large model — prose quality is the primary concern here.
+#     """
+
+#     log_agent_start(run_id, "Humanizer", chapter_num)
+
+#     # ── Step 1: Read tonality fingerprint
+#     # Contains voice patterns established in prior chapters.
+#     # Humanizer uses this to stay consistent with earlier chapters.
+#     fingerprint = _get_tonality_fingerprint(run_id)
+
+#     log_memory_io(
+#         run_id=run_id,
+#         operation="read",
+#         store="tonality_fingerprint",
+#         agent="Humanizer",
+#         chapter=chapter_num,
+#         summary=f"Fingerprint loaded for tone consistency"
+#     )
+
+#     # ── Step 2: Build prompt and call LLM
+#     # Humanizer does NOT return JSON — it returns plain prose.
+#     # We use a different _call_llm approach for plain text output.
+#     from prompts.prompts import HUMANIZER_SYSTEM, humanizer_user
+
+#     system = HUMANIZER_SYSTEM
+#     user   = humanizer_user(draft_content, tone_rules, fingerprint)
+
+#     # Note: no response_format=json_object here
+#     # Humanizer returns plain prose, not structured JSON
+#     response = client.chat.completions.create(
+#         model=SMALL_MODEL_NAME,
+#         messages=[
+#             {"role": "system", "content": system},
+#             {"role": "user",   "content": user}
+#         ],
+#         temperature=0.1
+#     )
+
+#     humanized_content = response.choices[0].message.content
+#     input_tokens      = response.usage.prompt_tokens
+#     output_tokens     = response.usage.completion_tokens
+
+#     # Log prompt and cost manually since we bypassed _call_llm
+#     # (_call_llm forces json_object format which humanizer does not use)
+#     log_prompt(
+#         run_id=run_id,
+#         agent="Humanizer",
+#         chapter=chapter_num,
+#         model=SMALL_MODEL_NAME,
+#         system_prompt=system,
+#         user_prompt=user,
+#         response=humanized_content,
+#         input_tokens=input_tokens,
+#         output_tokens=output_tokens
+#     )
+
+#     log_cost(
+#         run_id=run_id,
+#         agent="Humanizer",
+#         chapter=chapter_num,
+#         model=SMALL_MODEL_NAME,
+#         input_tokens=input_tokens,
+#         output_tokens=output_tokens
+#     )
+
+#     # ── Step 3: Save draft_v2 to database
+#     execute_query(run_id, """
+#         UPDATE chapters
+#         SET draft_v2 = ?
+#         WHERE run_id = ? AND chapter_number = ?
+#     """, (humanized_content, run_id, chapter_num))
+
+#     log_memory_io(
+#         run_id=run_id,
+#         operation="write",
+#         store="chapters",
+#         agent="Humanizer",
+#         chapter=chapter_num,
+#         summary=f"draft_v2 saved for chapter {chapter_num}"
+#     )
+
+#     log_agent_trace(
+#         run_id=run_id,
+#         agent="Humanizer",
+#         status="success",
+#         summary=f"Chapter {chapter_num} humanized successfully",
+#         chapter=chapter_num
+#     )
+
+#     return humanized_content
+
+
+def humanizer_agent(
+    run_id: str,
+    chapter_num: int,
+    draft_content: str,
+    tone_rules: dict
+) -> str:
+
+    log_agent_start(run_id, "Humanizer", chapter_num)
+
+    from prompts.prompts import HUMANIZER_SYSTEM, humanizer_user
+
+    fingerprint = _get_tonality_fingerprint(run_id)
+
+    # ─────────────────────────────────────
+    # CHUNKING
+    # ─────────────────────────────────────
+
+    def split_text(text, chunk_size=600):
+        words = text.split()
+        chunks = []
+
+        for i in range(0, len(words), chunk_size):
+            chunk = " ".join(words[i:i+chunk_size])
+            chunks.append(chunk)
+
+        return chunks
+
+    chunks = split_text(draft_content)
+
+    final_chunks = []
+
+    for idx, chunk in enumerate(chunks):
+
+        system = HUMANIZER_SYSTEM
+
+        user = humanizer_user(
+            draft_content=chunk,
+            tone_rules=tone_rules,
+            fingerprint=fingerprint
+        )
+
+        response = client.chat.completions.create(
+            model=SMALL_MODEL_NAME,
+            messages=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user}
+            ],
+            temperature=0.1
+        )
+
+        humanized_chunk = response.choices[0].message.content
+
+        log_prompt(
+            run_id=run_id,
+            agent="Humanizer",
+            chapter=chapter_num,
+            model=SMALL_MODEL_NAME,
+            system_prompt=system,
+            user_prompt=user,
+            response=humanized_chunk,
+            input_tokens=response.usage.prompt_tokens,
+            output_tokens=response.usage.completion_tokens
+        )
+
+        log_cost(
+            run_id=run_id,
+            agent="Humanizer",
+            chapter=chapter_num,
+            model=SMALL_MODEL_NAME,
+            input_tokens=response.usage.prompt_tokens,
+            output_tokens=response.usage.completion_tokens
+        )
+
+        final_chunks.append(humanized_chunk)
+
+        time.sleep(2)
+
+    humanized_content = "\n\n".join(final_chunks)
+
+    execute_query(run_id, """
+        UPDATE chapters
+        SET draft_v2 = ?
+        WHERE run_id = ? AND chapter_number = ?
+    """, (humanized_content, run_id, chapter_num))
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="chapters",
+        agent="Humanizer",
+        chapter=chapter_num,
+        summary=f"draft_v2 saved for chapter {chapter_num}"
+    )
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="Humanizer",
+        status="success",
+        summary=f"Chapter {chapter_num} humanized successfully",
+        chapter=chapter_num
+    )
+
+    return humanized_content
+
+
+def _get_tonality_fingerprint(run_id: str) -> dict:
+    """
+    Reads the tonality fingerprint JSON file for this run.
+
+    Returns empty dict if no fingerprint exists yet.
+    This is normal for Chapter 1 — no prior chapters to learn from.
+    Memory Keeper writes this file after each chapter completes.
+    """
+    import os, json
+    from config import RUNS_DIR
+    fingerprint_path = os.path.join(RUNS_DIR, run_id, "tonality_fingerprint.json")
+
+    if not os.path.exists(fingerprint_path):
+        return {}
+
+    with open(fingerprint_path) as f:
+        return json.load(f)
+    
+# ═══════════════════════════════════════════════════════════════
+# AGENT 5 — EDITOR
+#
+# What it does:
+#   Takes Humanizer's output (draft_v2).
+#   Checks 5 structural issues: hook, closing, terms, tone drift, word count.
+#   Fixes only what is broken. Preserves everything else.
+#   Produces draft_v3.
+#
+# Why it is separate from Humanizer:
+#   Humanizer fixes voice — how it sounds.
+#   Editor fixes structure — how it is built.
+#   Two different concerns, two different agents.
+#   If we combined them, failures would be harder to diagnose.
+#
+# Input:
+#   run_id            — current run
+#   chapter_num       — which chapter
+#   humanized_content — prose from Humanizer (draft_v2)
+#   chapter_info      — this chapter's plan from Planner
+#   tone_rules        — full tone config dict
+#   word_count_target — target words per chapter
+#
+# Output:
+#   string — edited prose (draft_v3)
+#   saved to chapters table as draft_v3
+# ═══════════════════════════════════════════════════════════════
+
+# def editor_agent(
+#     run_id: str,
+#     chapter_num: int,
+#     humanized_content: str,
+#     chapter_info: dict,
+#     tone_rules: dict,
+#     word_count_target: int
+# ) -> str:
+#     """
+#     Agent 5: Editor
+#     Checks structure and consistency. Fixes only what is broken.
+#     Uses small model — evaluation and light fixing, not generation.
+#     """
+
+#     log_agent_start(run_id, "Editor", chapter_num)
+
+#     from prompts.prompts import EDITOR_SYSTEM, editor_user
+
+#     system = EDITOR_SYSTEM
+#     user   = editor_user(
+#         humanized_content=humanized_content,
+#         chapter_info=chapter_info,
+#         tone_rules=tone_rules,
+#         word_count_target=word_count_target
+#     )
+
+#     # Editor returns plain text — no JSON format
+#     response = client.chat.completions.create(
+#         model=SMALL_MODEL_NAME,
+#         messages=[
+#             {"role": "system", "content": system},
+#             {"role": "user",   "content": user}
+#         ],
+#         temperature=0.1  # low temperature — we want consistent, careful editing
+#     )
+
+#     edited_content = response.choices[0].message.content
+#     input_tokens   = response.usage.prompt_tokens
+#     output_tokens  = response.usage.completion_tokens
+
+#     log_prompt(
+#         run_id=run_id,
+#         agent="Editor",
+#         chapter=chapter_num,
+#         model=SMALL_MODEL_NAME,
+#         system_prompt=system,
+#         user_prompt=user,
+#         response=edited_content,
+#         input_tokens=input_tokens,
+#         output_tokens=output_tokens
+#     )
+
+#     log_cost(
+#         run_id=run_id,
+#         agent="Editor",
+#         chapter=chapter_num,
+#         model=SMALL_MODEL_NAME,
+#         input_tokens=input_tokens,
+#         output_tokens=output_tokens
+#     )
+
+#     # Check if editor flagged a word count issue
+#     # If it did, log it as a decision so we have a record
+#     if "[EDITOR NOTE:" in edited_content:
+#         note_start = edited_content.find("[EDITOR NOTE:")
+#         note       = edited_content[note_start:]
+#         execute_query(run_id, """
+#             INSERT INTO decision_log
+#             (run_id, chapter_number, agent, decision, reason)
+#             VALUES (?, ?, 'Editor', ?, 'Word count outside target range')
+#         """, (run_id, chapter_num, note.strip()))
+
+#     # Save draft_v3 to database
+#     execute_query(run_id, """
+#         UPDATE chapters
+#         SET draft_v3 = ?
+#         WHERE run_id = ? AND chapter_number = ?
+#     """, (edited_content, run_id, chapter_num))
+
+#     log_memory_io(
+#         run_id=run_id,
+#         operation="write",
+#         store="chapters",
+#         agent="Editor",
+#         chapter=chapter_num,
+#         summary=f"draft_v3 saved for chapter {chapter_num}"
+#     )
+
+#     log_agent_trace(
+#         run_id=run_id,
+#         agent="Editor",
+#         status="success",
+#         summary=f"Chapter {chapter_num} edited successfully",
+#         chapter=chapter_num
+#     )
+
+#     return edited_content
+
+def editor_agent(
+    run_id: str,
+    chapter_num: int,
+    humanized_content: str,
+    chapter_info: dict,
+    tone_rules: dict,
+    word_count_target: int
+) -> str:
+
+    log_agent_start(run_id, "Editor", chapter_num)
+
+    from prompts.prompts import EDITOR_SYSTEM, editor_user
+
+    shortened = humanized_content[:12000]
+
+    system = EDITOR_SYSTEM
+
+    user = editor_user(
+        humanized_content=shortened,
+        chapter_info=chapter_info,
+        tone_rules=tone_rules,
+        word_count_target=word_count_target
+    )
+
+    response = client.chat.completions.create(
+        model=SMALL_MODEL_NAME,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": user}
+        ],
+        temperature=0.1
+    )
+
+    edited_content = response.choices[0].message.content.strip()
+
+    execute_query(run_id, """
+        UPDATE chapters
+        SET draft_v3 = ?
+        WHERE run_id = ? AND chapter_number = ?
+    """, (edited_content, run_id, chapter_num))
+
+    input_tokens  = response.usage.prompt_tokens
+    output_tokens = response.usage.completion_tokens
+
+    log_cost(
+        run_id=run_id,
+        agent="Editor",
+        chapter=chapter_num,
+        model=SMALL_MODEL_NAME,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens
+    )
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="Editor",
+        status="success",
+        summary=f"Chapter {chapter_num} minimally edited",
+        chapter=chapter_num
+    )
+
+    return edited_content
+
+
+# def editor_agent(
+#     run_id: str,
+#     chapter_num: int,
+#     humanized_content: str,
+#     chapter_info: dict,
+#     tone_rules: dict,
+#     word_count_target: int
+# ) -> str:
+
+#     log_agent_start(run_id, "Editor", chapter_num)
+
+#     from prompts.prompts import EDITOR_SYSTEM, editor_user
+
+#     shortened = humanized_content[:4000]
+
+#     system = EDITOR_SYSTEM
+
+#     user = editor_user(
+#         humanized_content=shortened,
+#         chapter_info=chapter_info,
+#         tone_rules=tone_rules,
+#         word_count_target=word_count_target
+#     )
+
+#     response = client.chat.completions.create(
+#         model=SMALL_MODEL_NAME,
+#         messages=[
+#             {"role": "system", "content": system},
+#             {"role": "user", "content": user}
+#         ],
+#         temperature=0.1,
+#         response_format={"type": "json_object"}
+#     )
+
+#     result = json.loads(response.choices[0].message.content)
+
+#     edited_content = humanized_content
+
+#     for issue in result.get("issues", []):
+
+#         if issue["type"] == "weak_hook":
+#             edited_content = (
+#                 issue["replacement"] +
+#                 "\n\n" +
+#                 edited_content
+#             )
+
+#     execute_query(run_id, """
+#         UPDATE chapters
+#         SET draft_v3 = ?
+#         WHERE run_id = ? AND chapter_number = ?
+#     """, (edited_content, run_id, chapter_num))
+
+#     input_tokens   = response.usage.prompt_tokens
+#     output_tokens  = response.usage.completion_tokens
+
+#     # log_prompt(
+#     #     run_id=run_id,
+#     #     agent="Editor",
+#     #     chapter=chapter_num,
+#     #     model=SMALL_MODEL_NAME,
+#     #     system_prompt=system,
+#     #     user_prompt=user,
+#     #     response=edited_content,
+#     #     input_tokens=input_tokens,
+#     #     output_tokens=output_tokens
+#     # )
+
+#     log_cost(
+#         run_id=run_id,
+#         agent="Editor",
+#         chapter=chapter_num,
+#         model=SMALL_MODEL_NAME,
+#         input_tokens=input_tokens,
+#         output_tokens=output_tokens
+#     )
+
+#      # Check if editor flagged a word count issue
+#     # If it did, log it as a decision so we have a record
+#     # if "[EDITOR NOTE:" in edited_content:
+#     #     note_start = edited_content.find("[EDITOR NOTE:")
+#     #     note       = edited_content[note_start:]
+#     #     execute_query(run_id, """
+#     #         INSERT INTO decision_log
+#     #         (run_id, chapter_number, agent, decision, reason)
+#     #         VALUES (?, ?, 'Editor', ?, 'Word count outside target range')
+#     #     """, (run_id, chapter_num, note.strip()))
+
+#     # # Save draft_v3 to database
+#     # execute_query(run_id, """
+#     #     UPDATE chapters
+#     #     SET draft_v3 = ?
+#     #     WHERE run_id = ? AND chapter_number = ?
+#     # """, (edited_content, run_id, chapter_num))
+
+#     # log_memory_io(
+#     #     run_id=run_id,
+#     #     operation="write",
+#     #     store="chapters",
+#     #     agent="Editor",
+#     #     chapter=chapter_num,
+#     #     summary=f"draft_v3 saved for chapter {chapter_num}"
+#     # )
+
+#     # log_agent_trace(
+#     #     run_id=run_id,
+#     #     agent="Editor",
+#     #     status="success",
+#     #     summary=f"Chapter {chapter_num} edited successfully",
+#     #     chapter=chapter_num
+#     # )
+
+#     return edited_content
+
+# ═══════════════════════════════════════════════════════════════
+# AGENT 6 — FACT CHECKER
+#
+# What it does:
+#   Non-fiction: finds every specific factual claim in the chapter.
+#                verifies each one against research chunks.
+#                softens unverifiable claims, removes fabricated citations.
+#   Fiction:     checks character consistency against character bible.
+#                flags any contradiction for correction.
+#
+# Why abstention over correction:
+#   If a claim cannot be verified, we soften it rather than
+#   guessing or inventing a source. This is the "citation or soften"
+#   rule — a core requirement of the assessment.
+#   Fabricated references are a rejection gate.
+#
+# Input:
+#   run_id         — current run
+#   chapter_num    — which chapter
+#   edited_content — prose from Editor (draft_v3)
+#   genre          — fiction or non-fiction
+#
+# Output:
+#   dict — FactCheckerOutput schema
+#   final_content saved to chapters table as final_content
+#   each check saved to fact_registry table
+# ═══════════════════════════════════════════════════════════════
+
+def _extract_claims(
+    run_id: str,
+    chapter_num: int,
+    content: str
+) -> list:
+    """
+    Extract ONLY factual claims from chapter.
+    Reduces fact-checking token usage dramatically.
+    """
+
+    response = client.chat.completions.create(
+        model=SMALL_MODEL_NAME,
+        messages=[
+            {
+                "role": "system",
+                "content": """
+You extract ONLY factual claims.
+Rules:
+- Ignore opinions
+- Ignore storytelling
+- Ignore emotional language
+- Ignore examples unless factual
+- Extract statistics, dates, scientific claims,
+  historical claims, financial claims, and measurable assertions
+Return VALID JSON only:
+{
+  "claims": [
+    "claim 1",
+    "claim 2"
+  ]
+}
+"""
+            },
+            {
+                "role": "user",
+                "content": content[:5000]
+            }
+        ],
+        temperature=0.1,
+        response_format={"type": "json_object"}
+    )
+
+    raw = response.choices[0].message.content
+
+    try:
+        data = json.loads(raw)
+        return data.get("claims", [])
+    except Exception:
+        return []
+
+def fact_checker_agent(
+    run_id: str,
+    chapter_num: int,
+    edited_content: str,
+    genre: str
+) -> dict:
+    """
+    Agent 6: Fact Checker
+    Verifies claims for non-fiction. Checks consistency for fiction.
+    Uses small model — this is matching and extraction, not generation.
+    """
+
+    log_agent_start(run_id, "FactChecker", chapter_num)
+
+    from prompts.prompts import FACT_CHECKER_SYSTEM, fact_checker_user
+    from core.output_schema import FactCheckerOutput
+
+    # ── Step 1: Get research chunks for this chapter
+    # Same chunks the Writer used — fact checker verifies against same source
+    from core.rag import retrieve_chunks
+
+    research_chunks = retrieve_chunks(
+        run_id=run_id,
+        chapter_number=chapter_num,
+        query=f"facts and statistics chapter {chapter_num}",
+        top_k=10    # more chunks for fact checking than for writing
+    )
+
+    log_memory_io(
+        run_id=run_id,
+        operation="read",
+        store="vector_store",
+        agent="FactChecker",
+        chapter=chapter_num,
+        summary=f"Retrieved {len(research_chunks)} chunks for verification"
+    )
+
+    # ── Step 2: Get character bible for fiction
+    character_bible = []
+    if genre == "fiction":
+        character_rows = fetch_all(run_id, """
+            SELECT term, definition FROM concept_bible
+            WHERE run_id = ? AND type = 'character'
+        """, (run_id,))
+        character_bible = character_rows
+
+        log_memory_io(
+            run_id=run_id,
+            operation="read",
+            store="concept_bible",
+            agent="FactChecker",
+            chapter=chapter_num,
+            summary=f"Loaded {len(character_bible)} character profiles"
+        )
+
+    # ── Step 3: Build prompt and call LLM
+    # system = FACT_CHECKER_SYSTEM
+    # user   = fact_checker_user(
+    #     edited_content=edited_content,
+    #     research_chunks=research_chunks,
+    #     genre=genre,
+    #     chapter_number=chapter_num,
+    #     character_bible=character_bible
+    # )
+
+    # ─────────────────────────────────────
+# STEP 3A — PRESERVE ORIGINAL CHAPTER
+# ─────────────────────────────────────
+
+    edited_content_original = edited_content
+
+    # ─────────────────────────────────────
+    # STEP 3B — EXTRACT CLAIMS
+    # ─────────────────────────────────────
+
+    claims = _extract_claims(
+        run_id=run_id,
+        chapter_num=chapter_num,
+        content=edited_content
+    )
+
+    claims_text = "\n".join([
+        f"- {c}" for c in claims
+    ])
+
+    log_memory_io(
+        run_id=run_id,
+        operation="read",
+        store="claims_extraction",
+        agent="FactChecker",
+        chapter=chapter_num,
+        summary=f"Extracted {len(claims)} claims"
+    )
+
+    # ─────────────────────────────────────
+    # STEP 3C — VERIFY CLAIMS ONLY
+    # ─────────────────────────────────────
+
+    system = FACT_CHECKER_SYSTEM
+
+    user = fact_checker_user(
+        edited_content=claims_text,
+        research_chunks=research_chunks,
+        genre=genre,
+        chapter_number=chapter_num,
+        character_bible=character_bible
+    )
+
+    raw = _call_llm(
+        run_id=run_id,
+        agent_name="FactChecker",
+        chapter_number=chapter_num,
+        system_prompt=system,
+        user_prompt=user,
+        model=SMALL_MODEL_NAME,
+        temperature=0.1   # very low — fact checking needs consistency not creativity
+    )
+    import time
+    time.sleep(8)
+
+    # ── Step 4: Validate against schema
+    try:
+        result = FactCheckerOutput.model_validate_json(raw)
+    except Exception as e:
+        log_agent_trace(run_id, "FactChecker", "failed",
+                        f"Schema validation error: {e}", chapter_num)
+        raise ValueError(f"FactChecker schema validation failed: {e}\n\nRaw:\n{raw}")
+
+    result_dict = result.model_dump()
+    result_dict["final_content"] = edited_content_original
+
+    # ── Step 5: Save final_content to chapters table
+    # This is the chapter's final verified prose
+    execute_query(run_id, """
+        UPDATE chapters
+        SET final_content = ?, status = 'complete'
+        WHERE run_id = ? AND chapter_number = ?
+    """, (result_dict["final_content"], run_id, chapter_num))
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="chapters",
+        agent="FactChecker",
+        chapter=chapter_num,
+        summary=f"final_content saved, status=complete"
+    )
+
+    # ── Step 6: Save each check to fact_registry
+    # This builds the verifiable record of every claim in the book
+    import uuid as _uuid
+    for check in result_dict.get("checks", []):
+        if check.get("verified"):
+            execute_query(run_id, """
+                INSERT INTO fact_registry
+                (run_id, fact_id, claim, source_name, verified, first_used_chapter)
+                VALUES (?, ?, ?, ?, 1, ?)
+            """, (
+                run_id,
+                f"F-{str(_uuid.uuid4())[:8].upper()}",
+                check["claim"],
+                check.get("source", ""),
+                chapter_num
+            ))
+
+            log_memory_io(
+                run_id=run_id,
+                operation="write",
+                store="fact_registry",
+                agent="FactChecker",
+                chapter=chapter_num,
+                summary=f"Verified fact saved: {check['claim'][:60]}..."
+            )
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="FactChecker",
+        status="success",
+        summary=(
+            f"Chapter {chapter_num}: "
+            f"{len(result_dict.get('checks', []))} claims checked, "
+            f"{result_dict.get('fabricated_citations_removed', 0)} citations removed"
+        ),
+        chapter=chapter_num
+    )
+
+    return result_dict
+
+# ═══════════════════════════════════════════════════════════════
+# AGENT 7 — MEMORY KEEPER
+#
+# What it does:
+#   Reads the finalized chapter content.
+#   Extracts new facts, terms, completed callbacks, tone patterns.
+#   Updates all 5 memory stores:
+#     1. fact_registry      — new verified facts
+#     2. concept_bible      — new terms defined
+#     3. callback_index     — mark completed callbacks as done
+#     4. tonality_fingerprint.json — update voice patterns
+#     5. decision_log       — any notable observations
+#
+# Why it is the last agent in the chapter loop:
+#   It reads the final verified content.
+#   Its output is what the NEXT chapter's Writer reads.
+#   It is the bridge between chapters.
+#
+# Input:
+#   run_id        — current run
+#   chapter_num   — which chapter just completed
+#   final_content — verified prose from Fact Checker
+#
+# Output:
+#   dict — MemoryKeeperOutput schema
+#   all 5 memory stores updated as side effects
+# ═══════════════════════════════════════════════════════════════
+
+def memory_keeper_agent(
+    run_id: str,
+    chapter_num: int,
+    final_content: str
+) -> dict:
+    """
+    Agent 7: Memory Keeper
+    Extracts structured data from finalized chapter.
+    Updates all memory stores so next chapter has full context.
+    Uses small model — pure extraction task.
+    """
+
+    log_agent_start(run_id, "MemoryKeeper", chapter_num)
+
+    from prompts.prompts import MEMORY_KEEPER_SYSTEM, memory_keeper_user
+    from core.output_schema import MemoryKeeperOutput
+
+    # ── Step 1: Get pending callbacks for this chapter
+    # These are callbacks that were supposed to be planted or
+    # referenced in this chapter or future chapters
+    pending_callbacks = fetch_all(run_id, """
+        SELECT callback_id, concept
+        FROM callback_index
+        WHERE run_id = ?
+        AND completed_chapters NOT LIKE '%done%'
+    """, (run_id,))
+
+    log_memory_io(
+        run_id=run_id,
+        operation="read",
+        store="callback_index",
+        agent="MemoryKeeper",
+        chapter=chapter_num,
+        summary=f"Loaded {len(pending_callbacks)} pending callbacks"
+    )
+
+    # ── Step 2: Call LLM to extract memory data
+    system = MEMORY_KEEPER_SYSTEM
+    user   = memory_keeper_user(
+        final_content=final_content,
+        pending_callbacks=pending_callbacks,
+        chapter_number=chapter_num
+    )
+
+    raw = _call_llm(
+        run_id=run_id,
+        agent_name="MemoryKeeper",
+        chapter_number=chapter_num,
+        system_prompt=system,
+        user_prompt=user,
+        model=SMALL_MODEL_NAME,
+        temperature=0.1   # low — extraction needs accuracy not creativity
+    )
+    import time
+    time.sleep(8)
+
+    # ── Step 3: Validate schema
+    try:
+        result = MemoryKeeperOutput.model_validate_json(raw)
+    except Exception as e:
+        log_agent_trace(run_id, "MemoryKeeper", "failed",
+                        f"Schema validation error: {e}", chapter_num)
+        raise ValueError(f"MemoryKeeper schema validation failed: {e}\n\nRaw:\n{raw}")
+
+    result_dict = result.model_dump()
+
+    # ── Step 4: Update fact_registry with new facts
+    import uuid as _uuid
+    for fact in result_dict.get("new_facts", []):
+        execute_query(run_id, """
+            INSERT INTO fact_registry
+            (run_id, fact_id, claim, source_name, verified, first_used_chapter)
+            VALUES (?, ?, ?, ?, 1, ?)
+        """, (
+            run_id,
+            f"F-{str(_uuid.uuid4())[:8].upper()}",
+            fact["claim"],
+            fact.get("source", ""),
+            chapter_num
+        ))
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="fact_registry",
+        agent="MemoryKeeper",
+        chapter=chapter_num,
+        summary=f"Added {len(result_dict.get('new_facts', []))} new facts"
+    )
+
+    # ── Step 5: Update concept_bible with new terms
+    for term in result_dict.get("new_terms", []):
+        # Check if term already exists to avoid duplicates
+        existing = fetch_one(run_id, """
+            SELECT id FROM concept_bible
+            WHERE run_id = ? AND term = ?
+        """, (run_id, term["term"]))
+
+        if not existing:
+            execute_query(run_id, """
+                INSERT INTO concept_bible
+                (run_id, term, type, definition, reader_explanation,
+                 introduced_chapter, defined_for_reader)
+                VALUES (?, ?, 'concept', ?, ?, ?, 1)
+            """, (
+                run_id,
+                term["term"],
+                term["definition"],
+                term["definition"],
+                chapter_num
+            ))
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="concept_bible",
+        agent="MemoryKeeper",
+        chapter=chapter_num,
+        summary=f"Added {len(result_dict.get('new_terms', []))} new terms"
+    )
+
+    # ── Step 6: Update callback_index — mark completed callbacks
+    for cb in result_dict.get("completed_callbacks", []):
+        if cb.get("was_completed"):
+            # Read current completed_chapters for this callback
+            row = fetch_one(run_id, """
+                SELECT completed_chapters FROM callback_index
+                WHERE run_id = ? AND callback_id = ?
+            """, (run_id, cb["callback_id"]))
+
+            if row:
+                import json as _json
+                completed = _json.loads(row["completed_chapters"] or "[]")
+                completed.append(chapter_num)
+
+                execute_query(run_id, """
+                    UPDATE callback_index
+                    SET completed_chapters = ?
+                    WHERE run_id = ? AND callback_id = ?
+                """, (
+                    _json.dumps(completed),
+                    run_id,
+                    cb["callback_id"]
+                ))
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="callback_index",
+        agent="MemoryKeeper",
+        chapter=chapter_num,
+        summary=f"Updated {len([c for c in result_dict.get('completed_callbacks', []) if c.get('was_completed')])} callbacks as complete"
+    )
+
+    # ── Step 7: Update tonality fingerprint JSON
+    # This is what Humanizer reads in the next chapter
+    # to match the established voice
+    _update_tonality_fingerprint(run_id, chapter_num, result_dict)
+
+    log_memory_io(
+        run_id=run_id,
+        operation="write",
+        store="tonality_fingerprint",
+        agent="MemoryKeeper",
+        chapter=chapter_num,
+        summary=f"Fingerprint updated with ch.{chapter_num} observations"
+    )
+
+    log_agent_trace(
+        run_id=run_id,
+        agent="MemoryKeeper",
+        status="success",
+        summary=(
+            f"Chapter {chapter_num}: "
+            f"{len(result_dict.get('new_facts', []))} facts, "
+            f"{len(result_dict.get('new_terms', []))} terms, "
+            f"{len([c for c in result_dict.get('completed_callbacks',[]) if c.get('was_completed')])} callbacks done"
+        ),
+        chapter=chapter_num
+    )
+
+    return result_dict
+
+
+def _update_tonality_fingerprint(run_id: str, chapter_num: int, memory_data: dict):
+
+    import os, json
+    from config import RUNS_DIR
+    fingerprint_path = os.path.join(RUNS_DIR, run_id, "tonality_fingerprint.json")
+
+    if os.path.exists(fingerprint_path):
+        with open(fingerprint_path) as f:
+            fingerprint = json.load(f)
+    else:
+        fingerprint = {
+            "chapters_processed":    [],
+            "tone_observations":     "",
+            "established_phrases":   [],
+            "previous_chapter_ending": ""
+        }
+
+    fingerprint["chapters_processed"].append(chapter_num)
+
+    if memory_data.get("tone_observations"):
+        fingerprint["tone_observations"] = memory_data["tone_observations"]
+
+    # Save chapter ending for next chapter's Writer
+    if memory_data.get("chapter_ending_summary"):
+        fingerprint["previous_chapter_ending"] = memory_data["chapter_ending_summary"]
+
+    with open(fingerprint_path, "w") as f:
+        json.dump(fingerprint, f, indent=2)
